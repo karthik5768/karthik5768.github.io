@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RouteNav phone</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--card:#f2f2f2;--acc:#0a7ea4;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#101216;--fg:#eee;--mut:#9aa3ad;--card:#1c2027;--acc:#3cc8f0;--on:#04202a}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;max-width:520px;margin-inline:auto}
+h1{font-size:20px;margin:0 0 12px}
+.card{background:var(--card);border-radius:12px;padding:12px;margin-bottom:12px}
+label{display:block;font-size:13px;color:var(--mut);margin:8px 0 4px}
+input{width:100%;padding:10px;border-radius:8px;border:1px solid #8886;background:var(--bg);color:var(--fg);font-size:16px}
+button{padding:12px 16px;border:0;border-radius:10px;background:var(--acc);color:var(--on);font-size:16px;margin:8px 8px 0 0}
+button.sec{background:#8885;color:var(--fg)}
+.k{color:var(--mut)}
+.line{margin:4px 0;font-size:15px}
+pre{font-size:12px;white-space:pre-wrap;max-height:200px;overflow:auto;margin:0}
+</style>
+</head>
+<body>
+<h1>RouteNav</h1>
+
+<div class="card">
+  <label for="token">Mapbox access token (public, starts with pk.)</label>
+  <input id="token" type="password" autocomplete="off" placeholder="pk...">
+  <button id="btnConnect">1. Connect to ESP32</button>
+  <div class="line" id="stBle"><span class="k">ESP32:</span> not connected</div>
+</div>
+
+<div class="card">
+  <label for="dest">Destination as latitude,longitude</label>
+  <input id="dest" inputmode="text" placeholder="e.g. 18.5204, 73.8567">
+  <div class="line k" style="font-size:12px">Tip: in Google Maps, long-press a spot and copy the coordinates shown in the search box.</div>
+  <button id="btnStart">2. Start</button>
+  <button id="btnStop" class="sec">Stop</button>
+</div>
+
+<div class="card">
+  <div class="line"><span class="k">GPS:</span> <span id="stGps">-</span></div>
+  <div class="line"><span class="k">Route:</span> <span id="stRoute">-</span></div>
+  <div class="line"><span class="k">Next:</span> <span id="stNext">-</span></div>
+  <div class="line"><span class="k">Off route:</span> <span id="stOff">-</span></div>
+</div>
+
+<div class="card"><pre id="log"></pre></div>
+
+<script>
+'use strict';
+// ---------- Settings ----------
+const SVC = '7a0c0001-3d1e-4c36-9a6a-5c1d2b9e0001';
+const RXU = '7a0c0002-3d1e-4c36-9a6a-5c1d2b9e0001';
+const CFG = {
+  maxPts: 600,          // route points sent to the ESP32 (it holds up to 800)
+  chunkPts: 2,          // points per BLE write; 2 fits the default 20-byte limit. Try 20 if your phone negotiates a bigger MTU.
+  offRouteM: 40,        // metres from the route before we count it as off route
+  offRouteFixes: 4,     // consecutive GPS fixes off route before rerouting
+  rerouteMinMs: 15000,  // never reroute more often than this
+  turnReachedM: 20      // when we are this close to a turn, move on to the next one
+};
+
+const $ = id => document.getElementById(id);
+const R = 6371000, rad = x => x * Math.PI / 180;
+let dev = null, rx = null;
+let route = null;            // {pts, steps, last, stepIdx}
+let dest = null;
+let watchId = null, wakeLock = null;
+let offCount = 0, lastReroute = 0, rerouting = false;
+let anchor = null, lastHdg = 0;
+let lastNavSent = 0;
+
+function log(msg) {
+  const el = $('log');
+  el.textContent += new Date().toLocaleTimeString() + '  ' + msg + '\n';
+  const lines = el.textContent.split('\n');
+  if (lines.length > 60) el.textContent = lines.slice(-50).join('\n');
+  el.scrollTop = el.scrollHeight;
+}
+
+try { $('token').value = localStorage.getItem('mbtoken') || ''; $('dest').value = localStorage.getItem('dest') || ''; } catch (e) {}
+
+// ---------- Geometry helpers ----------
+function haversine(a, b) {
+  const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function bearing(a, b) {
+  const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
+  const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon));
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+function toLocal(p, ref) {
+  return { x: (p.lon - ref.lon) * 111320 * Math.cos(rad(ref.lat)), y: (p.lat - ref.lat) * 111320 };
+}
+function perpDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+  if (l2 === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+// Ramer-Douglas-Peucker, iterative
+function simplify(points, tol) {
+  const n = points.length;
+  if (n < 3) return points.slice();
+  const keep = new Uint8Array(n);
+  keep[0] = keep[n - 1] = 1;
+  const L = points.map(p => toLocal(p, points[0]));
+  const stack = [[0, n - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    let maxd = 0, idx = -1;
+    for (let i = a + 1; i < b; i++) {
+      const d = perpDist(L[i], L[a], L[b]);
+      if (d > maxd) { maxd = d; idx = i; }
+    }
+    if (maxd > tol && idx > 0) { keep[idx] = 1; stack.push([a, idx], [idx, b]); }
+  }
+  return points.filter((_, i) => keep[i]);
+}
+function simplifyToMax(points, max) {
+  let tol = 2, out = simplify(points, tol);
+  while (out.length > max && tol < 1000) { tol *= 1.5; out = simplify(points, tol); }
+  return out;
+}
+function distToSeg(pos, a, b) {
+  const kx = 111320 * Math.cos(rad(pos.lat)), ky = 111320;
+  const ax = (a.lon - pos.lon) * kx, ay = (a.lat - pos.lat) * ky;
+  const bx = (b.lon - pos.lon) * kx, by = (b.lat - pos.lat) * ky;
+  const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+  let t = l2 ? (-ax * dx - ay * dy) / l2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(ax + t * dx, ay + t * dy);
+}
+function snap(pos) {
+  const pts = route.pts;
+  let best = 1e9, bi = route.last;
+  let lo = Math.max(0, route.last - 10), hi = Math.min(pts.length - 2, route.last + 80);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = lo; i <= hi; i++) {
+      const d = distToSeg(pos, pts[i], pts[i + 1]);
+      if (d < best) { best = d; bi = i; }
+    }
+    if (best < 60 || pass === 1) break;
+    lo = 0; hi = pts.length - 2;
+  }
+  route.last = bi;
+  return { i: bi, d: best };
+}
+
+// ---------- BLE ----------
+let chain = Promise.resolve(), pending = 0, uploading = false;
+function sendRaw(u8) {
+  pending++;
+  chain = chain
+    .then(() => rx ? rx.writeValueWithoutResponse(u8) : null)
+    .catch(e => log('BLE write failed: ' + e.message))
+    .finally(() => { pending--; });
+  return chain;
+}
+function sendLive(u8) {            // position/nav updates: drop them if the link is busy
+  if (!rx || uploading || pending > 2) return;
+  sendRaw(u8);
+}
+function packPose(lat, lon, hdg, spd) {
+  const b = new DataView(new ArrayBuffer(13));
+  b.setUint8(0, 0x10);
+  b.setInt32(1, Math.round(lat * 1e6), true);
+  b.setInt32(5, Math.round(lon * 1e6), true);
+  b.setUint16(9, Math.round((((hdg % 360) + 360) % 360) * 10) % 3600, true);
+  b.setUint16(11, Math.min(65535, Math.round(spd * 100)), true);
+  return new Uint8Array(b.buffer);
+}
+function ascii(s) { return (s || '').normalize('NFD').replace(/[^\x20-\x7e]/g, ''); }
+function packNav(code, dist, name) {
+  const enc = new TextEncoder().encode(ascii(name)).slice(0, 15);
+  const u = new Uint8Array(4 + enc.length);
+  const d = Math.max(0, Math.min(65535, Math.round(dist)));
+  u[0] = 0x11; u[1] = code; u[2] = d & 255; u[3] = d >> 8;
+  u.set(enc, 4);
+  return u;
+}
+async function uploadRoute(pts) {
+  uploading = true;
+  try {
+    const h = new DataView(new ArrayBuffer(3));
+    h.setUint8(0, 1); h.setUint16(1, pts.length, true);
+    await sendRaw(new Uint8Array(h.buffer));
+    for (let i = 0; i < pts.length; i += CFG.chunkPts) {
+      const n = Math.min(CFG.chunkPts, pts.length - i);
+      const d = new DataView(new ArrayBuffer(3 + 8 * n));
+      d.setUint8(0, 2); d.setUint16(1, i, true);
+      for (let k = 0; k < n; k++) {
+        d.setInt32(3 + 8 * k, Math.round(pts[i + k].lat * 1e6), true);
+        d.setInt32(7 + 8 * k, Math.round(pts[i + k].lon * 1e6), true);
+      }
+      await sendRaw(new Uint8Array(d.buffer));
+      if ((i / CFG.chunkPts) % 25 === 0) $('stRoute').textContent = 'sending ' + Math.round(100 * i / pts.length) + '%';
+    }
+    await sendRaw(new Uint8Array([3]));
+    $('stRoute').textContent = pts.length + ' points sent';
+    log('route uploaded: ' + pts.length + ' points');
+  } finally { uploading = false; }
+}
+
+$('btnConnect').onclick = async () => {
+  try {
+    if (!navigator.bluetooth) { log('Web Bluetooth is not available. Use Chrome on Android, opened over https.'); return; }
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'RouteNav' }], optionalServices: [SVC] });
+    dev.addEventListener('gattserverdisconnected', () => {
+      rx = null; $('stBle').innerHTML = '<span class="k">ESP32:</span> disconnected'; log('ESP32 disconnected');
+    });
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    rx = await svc.getCharacteristic(RXU);
+    $('stBle').innerHTML = '<span class="k">ESP32:</span> connected';
+    log('connected to ' + dev.name);
+  } catch (e) { log('Connect failed: ' + e.message); }
+};
+
+// ---------- Routing (Mapbox Directions) ----------
+async function fetchRoute(from, to) {
+  const token = $('token').value.trim();
+  if (!token) throw new Error('Enter your Mapbox token first');
+  const url = 'https://api.mapbox.com/directions/v5/mapbox/driving/' +
+    from.lon + ',' + from.lat + ';' + to.lon + ',' + to.lat +
+    '?geometries=geojson&overview=full&steps=true&access_token=' + encodeURIComponent(token);
+  const r = await fetch(url);
+  const j = await r.json();
+  if (!j.routes || !j.routes.length) throw new Error(j.message || j.code || 'no route found');
+  const rt = j.routes[0];
+  const full = rt.geometry.coordinates.map(([lon, lat]) => ({ lat, lon }));
+  const steps = rt.legs[0].steps.map(s => ({
+    type: s.maneuver.type, mod: s.maneuver.modifier || '', name: s.name || '',
+    loc: { lon: s.maneuver.location[0], lat: s.maneuver.location[1] }
+  }));
+  return { full, steps };
+}
+async function buildAndSendRoute(from) {
+  const { full, steps } = await fetchRoute(from, dest);
+  const pts = simplifyToMax(full, CFG.maxPts);
+  route = { pts, steps, last: 0, stepIdx: 0 };
+  offCount = 0;
+  log('route: ' + full.length + ' points -> ' + pts.length + ' after simplifying, ' + steps.length + ' steps');
+  await uploadRoute(pts);
+}
+async function reroute(from) {
+  rerouting = true; lastReroute = Date.now();
+  log('off route, rerouting...');
+  try { await buildAndSendRoute(from); } catch (e) { log('reroute failed: ' + e.message); }
+  rerouting = false;
+}
+
+// ---------- Next turn ----------
+function maneuverCode(step) {
+  if (step.type === 'arrive') return 8;
+  switch (step.mod) {
+    case 'left': return 1; case 'right': return 2;
+    case 'slight left': return 3; case 'slight right': return 4;
+    case 'sharp left': return 5; case 'sharp right': return 6;
+    case 'uturn': return 7; default: return 0;
+  }
+}
+function nextTurn(cur) {
+  const st = route.steps;
+  if (st.length < 2) return { code: 8, dist: 0, name: '' };
+  while (route.stepIdx < st.length - 2 && haversine(cur, st[route.stepIdx + 1].loc) < CFG.turnReachedM) route.stepIdx++;
+  const next = st[route.stepIdx + 1];
+  // Straight-line distance to the turn. It is a bit short on winding roads.
+  return { code: maneuverCode(next), dist: haversine(cur, next.loc), name: next.name };
+}
+
+// ---------- GPS ----------
+function onFix(pos) {
+  const c = pos.coords;
+  const cur = { lat: c.latitude, lon: c.longitude };
+  const spd = (c.speed != null && !isNaN(c.speed)) ? c.speed : 0;
+  let hdg = (c.heading != null && !isNaN(c.heading) && spd > 1) ? c.heading : null;
+  if (!anchor) anchor = cur;
+  if (hdg === null && haversine(anchor, cur) > 5) hdg = bearing(anchor, cur);
+  if (haversine(anchor, cur) > 5) anchor = cur;
+  if (hdg === null) hdg = lastHdg;
+  lastHdg = hdg;
+
+  $('stGps').textContent = cur.lat.toFixed(5) + ', ' + cur.lon.toFixed(5) + '  \u00b1' + Math.round(c.accuracy) + ' m  ' + (spd * 3.6).toFixed(0) + ' km/h';
+  sendLive(packPose(cur.lat, cur.lon, hdg, spd));
+  if (!route) return;
+
+  const s = snap(cur);
+  $('stOff').textContent = Math.round(s.d) + ' m';
+  offCount = s.d > CFG.offRouteM ? offCount + 1 : 0;
+  if (offCount >= CFG.offRouteFixes && !rerouting && !uploading && Date.now() - lastReroute > CFG.rerouteMinMs) reroute(cur);
+
+  const t = nextTurn(cur);
+  $('stNext').textContent = ['straight', 'left', 'right', 'slight left', 'slight right', 'sharp left', 'sharp right', 'u-turn', 'arrive'][t.code] +
+    ' in ' + Math.round(t.dist) + ' m  ' + t.name;
+  if (Date.now() - lastNavSent > 800) { lastNavSent = Date.now(); sendLive(packNav(t.code, t.dist, t.name)); }
+}
+
+function getPosition() {
+  return new Promise((res, rej) => navigator.geolocation.getCurrentPosition(res, rej, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }));
+}
+
+$('btnStart').onclick = async () => {
+  try {
+    if (!rx) { log('Connect to the ESP32 first'); return; }
+    const m = $('dest').value.match(/(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)/);
+    if (!m) { log('Destination should look like 18.5204, 73.8567'); return; }
+    dest = { lat: parseFloat(m[1]), lon: parseFloat(m[2]) };
+    try { localStorage.setItem('mbtoken', $('token').value.trim()); localStorage.setItem('dest', $('dest').value); } catch (e) {}
+    log('getting your position...');
+    const p = await getPosition();
+    await buildAndSendRoute({ lat: p.coords.latitude, lon: p.coords.longitude });
+    if (watchId === null) watchId = navigator.geolocation.watchPosition(onFix, e => log('GPS error: ' + e.message), { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+    try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+    log('navigating. keep this page open and the screen on.');
+  } catch (e) { log('Start failed: ' + e.message); }
+};
+
+$('btnStop').onclick = async () => {
+  if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  route = null;
+  if (rx) await sendRaw(new Uint8Array([0x20]));
+  try { if (wakeLock) { await wakeLock.release(); wakeLock = null; } } catch (e) {}
+  $('stRoute').textContent = '-'; $('stNext').textContent = '-'; $('stOff').textContent = '-';
+  log('stopped');
+};
+</script>
+</body>
+</html>
